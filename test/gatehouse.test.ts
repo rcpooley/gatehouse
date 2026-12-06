@@ -464,6 +464,20 @@ describe("tokens", () => {
 		);
 	});
 
+	test("another client can't sign an agent out", async () => {
+		const { tokens } = await connect("alice");
+		const other = new Client(app.origin);
+		await other.register();
+		await fetch(`${app.origin}/oauth/revoke`, {
+			method: "POST",
+			body: new URLSearchParams({
+				client_id: other.id,
+				token: tokens.access_token,
+			}),
+		});
+		assert.equal((await whoami(app.origin, tokens.access_token)).status, 200);
+	});
+
 	for (const kind of ["access_token", "refresh_token"]) {
 		test(`signing out with the ${kind} disconnects the agent`, async () => {
 			const { client, tokens } = await connect(`leaver-${kind}`);

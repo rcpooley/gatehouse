@@ -98,7 +98,12 @@ export function createProvider(o: {
 				enabled: true,
 				issueRegistrationAccessToken: false,
 			},
-			revocation: { enabled: true },
+			revocation: {
+				enabled: true,
+				// A client may hand back only its own tokens.
+				allowedPolicy: (_ctx, client, token) =>
+					token.clientId === client.clientId,
+			},
 			// Experimental in oidc-provider: `ack` accepts this draft, and the dependency is pinned to a
 			// minor version because a minor may change it.
 			clientIdMetadataDocument: { enabled: true, ack: "draft-03" },
