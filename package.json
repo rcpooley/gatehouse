@@ -1,6 +1,6 @@
 {
 	"name": "@rcpooley/gatehouse",
-	"version": "0.1.0",
+	"version": "0.1.1",
 	"description": "OAuth sign-in for AI agents: an MCP-ready authorization server, connected agents and their permissions, in your app's own Postgres database.",
 	"license": "MIT",
 	"type": "module",
