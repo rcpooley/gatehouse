@@ -2,6 +2,7 @@
 
 import { sha256 } from "./adapter.ts";
 import { type PgPool, type Queryable, transaction } from "./db.ts";
+import { type ClientDetails, keepDocument } from "./documents.ts";
 import { GatehouseError } from "./errors.ts";
 
 export interface Agent<Access = unknown> {
@@ -46,7 +47,12 @@ const toAgent = <Access>(r: Row<Access>): Agent<Access> => ({
 
 export function cleanName(v: unknown): string {
 	const name = typeof v === "string" ? v.trim() : "";
-	if (!name || name.length > NAME_MAX) {
+	if (
+		!name ||
+		name.length > NAME_MAX ||
+		name.includes("\0") ||
+		!name.isWellFormed()
+	) {
 		throw new GatehouseError(
 			400,
 			"bad_name",
@@ -127,18 +133,25 @@ export function createAgents<Access>(
 	};
 }
 
-/** Record an approval. The agent stays out of lists until its client has collected a token. */
+/**
+ * Record an approval. The agent stays out of lists until its client has collected a token.
+ * A request is answered once: a second answer, even at the same moment, is refused.
+ */
 export async function createAgent(
 	db: PgPool,
 	a: {
+		requestId: string;
 		userId: string;
 		name: string;
 		access: unknown;
 		clientId: string;
 		clientName: string | null;
+		client: ClientDetails;
 	},
 ): Promise<string> {
 	return transaction(db, async (c) => {
+		// Undone with the rest of the transaction if the approval is refused below.
+		if (!(await claimRequest(c, a.requestId))) throw answered();
 		// One approval at a time per person, so two can't both be the last one allowed.
 		await c.query("SELECT pg_advisory_xact_lock(hashtext($1))", [
 			`gatehouse:agents:${a.userId}`,
@@ -163,9 +176,29 @@ export async function createAgent(
 			"UPDATE gatehouse_oauth SET expires_at = NULL WHERE kind = 'Client' AND id = $1",
 			[a.clientId],
 		);
+		await keepDocument(c, a.clientId, a.client);
 		return rows[0].id;
 	});
 }
+
+/** True for the first answer to a waiting sign-in only. */
+export async function claimRequest(
+	db: Queryable,
+	requestId: string,
+): Promise<boolean> {
+	const { rowCount } = await db.query(
+		"UPDATE gatehouse_oauth SET consumed_at = now() WHERE kind = 'Interaction' AND id = $1 AND consumed_at IS NULL",
+		[sha256(requestId)],
+	);
+	return !!rowCount;
+}
+
+export const answered = () =>
+	new GatehouseError(
+		409,
+		"answered",
+		"This sign-in was already answered. Start again from your agent.",
+	);
 
 /** The agent a bearer token belongs to, with its permissions as they are now. */
 export async function agentForToken<Access>(

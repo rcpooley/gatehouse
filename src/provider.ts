@@ -15,6 +15,7 @@ import Provider, {
 } from "oidc-provider";
 import { createAdapter } from "./adapter.ts";
 import type { PgPool } from "./db.ts";
+import { documentFetch } from "./documents.ts";
 
 /** OAuth scopes aren't used for permissions (the app's `access` is), but a token needs one. */
 export const SCOPE = "agent";
@@ -137,7 +138,7 @@ export function createProvider(o: {
 		issueRefreshToken: () => true,
 		expiresWithSession: () => false,
 		rotateRefreshToken: true,
-		// Signing out from the client disconnects the agent, whichever token it hands back.
+		// Signing out from the client disconnects the agent, whichever valid token it hands back.
 		revokeGrantPolicy: () => true,
 		ttl: {
 			AccessToken: ACCESS_TOKEN_TTL,
@@ -150,15 +151,9 @@ export function createProvider(o: {
 			IdToken: HOUR,
 		},
 		clientBasedCORS: () => true,
-		// The library checks where a client's metadata document is hosted through this dispatcher, and
-		// only warns if it couldn't set that up. Refuse instead, so nobody can make the app fetch from
-		// its own network.
-		fetch: (url, options) => {
-			if (!(options as { dispatcher?: unknown }).dispatcher) {
-				throw new Error("gatehouse: refusing an unprotected outgoing request");
-			}
-			return globalThis.fetch(url, options);
-		},
+		fetch: documentFetch(o.db),
+		// Never fetch anything a client's details point to.
+		sectorIdentifierUriValidate: () => false,
 		renderError: (ctx, out) => {
 			ctx.type = "html";
 			ctx.body = `<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Couldn't connect</title><body style="font:16px/1.5 system-ui,sans-serif;max-width:32rem;margin:4rem auto;padding:0 1rem"><h1 style="font-size:1.25rem">Couldn't connect to ${escapeHtml(o.name)}</h1><p>Start again from your agent.</p><p style="color:#666">${escapeHtml(String(out.error_description ?? out.error))}</p></body></html>`;

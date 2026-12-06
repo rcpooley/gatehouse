@@ -7,13 +7,19 @@ import express, {
 } from "express";
 import type Provider from "oidc-provider";
 import { errors } from "oidc-provider";
-import { cleanName, createAgent } from "./agents.ts";
+import {
+	answered,
+	claimRequest,
+	cleanName,
+	createAgent,
+	type createAgents,
+} from "./agents.ts";
 import type { PgPool } from "./db.ts";
+import { CLIENT_NAME_MAX, cleanText, clientDetails } from "./documents.ts";
 import { GatehouseError } from "./errors.ts";
 import { SCOPE, SESSION_COOKIE } from "./provider.ts";
 import { rateLimit } from "./rateLimit.ts";
 
-const CLIENT_NAME_MAX = 100;
 const AUTHORIZE_PARAMS = [
 	"client_id",
 	"redirect_uri",
@@ -45,6 +51,7 @@ export function createRouter<Access>(o: {
 	perMinute: number;
 	currentUser: (req: Request) => Promise<string | null>;
 	parse: (input: unknown, userId: string) => Promise<Access>;
+	disconnect: ReturnType<typeof createAgents<Access>>["disconnect"];
 }): Router {
 	const { provider, origin, resource } = o;
 	const router = Router();
@@ -77,6 +84,16 @@ export function createRouter<Access>(o: {
 		void oidc(req, res);
 	};
 
+	// Postgres can't store this character, and nothing valid has it.
+	const badCharacters = (res: Response, values: Iterable<unknown>) => {
+		if (![...values].some((v) => String(v).includes("\0"))) return false;
+		res.status(400).json({
+			error: "invalid_request",
+			error_description: "The request has invalid characters",
+		});
+		return true;
+	};
+
 	// ---- discovery ----
 
 	router.get(
@@ -102,6 +119,7 @@ export function createRouter<Access>(o: {
 
 	router.get("/oauth/authorize", (req, res) => {
 		const from = new URL(req.originalUrl, origin).searchParams;
+		if (badCharacters(res, from.values())) return;
 		const to = new URLSearchParams({ scope: SCOPE });
 		for (const name of AUTHORIZE_PARAMS) {
 			for (const v of from.getAll(name)) to.append(name, v);
@@ -116,21 +134,24 @@ export function createRouter<Access>(o: {
 	router.get("/oauth/authorize/:id", toProvider);
 
 	// Take only what is needed from a registration. Every client is public and uses the same flow.
+	// Anyone can register, and it is stored for a day, so it has a lower limit of its own.
+	router.options("/oauth/register", (_req, res) => {
+		res
+			.set({
+				"access-control-allow-origin": "*",
+				"access-control-allow-methods": "POST",
+				"access-control-allow-headers": "content-type",
+			})
+			.status(204)
+			.end();
+	});
 	router.post(
 		"/oauth/register",
+		rateLimit(Math.ceil(o.perMinute / 6)),
 		express.json({ limit: "16kb" }),
 		(req, res) => {
-			const body = req.body ?? {};
-			const name =
-				typeof body.client_name === "string"
-					? body.client_name.trim().slice(0, CLIENT_NAME_MAX)
-					: "";
-			req.body = {
-				redirect_uris: body.redirect_uris,
-				// Said here too: the library makes a secret from the request alone, before its defaults.
-				token_endpoint_auth_method: "none",
-				...(name ? { client_name: name } : {}),
-			};
+			res.set("access-control-allow-origin", "*");
+			req.body = clientDetails(req.body);
 			toProvider(req, res);
 		},
 	);
@@ -140,6 +161,7 @@ export function createRouter<Access>(o: {
 		express.urlencoded({ extended: false, limit: "16kb" }),
 		(req, res) => {
 			if (req.body) {
+				if (badCharacters(res, Object.values(req.body))) return;
 				// Some clients repeat the scope they first asked for, which isn't the one they got.
 				const { scope: _, ...body } = req.body;
 				if (body.resource) body.resource = cleanResource(body.resource);
@@ -148,10 +170,7 @@ export function createRouter<Access>(o: {
 			toProvider(req, res);
 		},
 	);
-	router.options(
-		["/oauth/token", "/oauth/revoke", "/oauth/register"],
-		toProvider,
-	);
+	router.options(["/oauth/token", "/oauth/revoke"], toProvider);
 
 	// Clients probe other addresses too. A clear 404 keeps an app's catch-all page from answering.
 	router.use((req, res, next) => {
@@ -167,32 +186,40 @@ export function createRouter<Access>(o: {
 		throw new GatehouseError(status, code, message);
 	};
 
+	const expired = () =>
+		refuse(
+			404,
+			"expired",
+			"This sign-in has expired. Start again from your agent.",
+		);
+
 	/** The waiting request, for the browser that started it. */
 	const waiting = async (req: Request, res: Response) => {
 		const details = await provider.interactionDetails(req, res).catch((e) => {
 			if (e instanceof errors.SessionNotFound) return null;
 			throw e;
 		});
-		if (!details || details.uid !== req.params.id) {
-			return refuse(
-				404,
-				"expired",
-				"This sign-in has expired. Start again from your agent.",
-			);
-		}
+		if (!details || details.uid !== req.params.id) return expired();
 		const clientId = String(details.params.client_id);
-		const client = await provider.Client.find(clientId);
-		if (!client) {
+		const client = await provider.Client.find(clientId).catch((e) => {
+			if (!(e instanceof errors.OIDCProviderError)) throw e;
 			return refuse(
-				404,
-				"expired",
-				"This sign-in has expired. Start again from your agent.",
+				502,
+				"client_unavailable",
+				"This agent's details can't be read right now. Try again in a moment.",
 			);
-		}
+		});
+		if (!client) return expired();
 		return {
 			details,
 			clientId,
-			clientName: client.clientName?.slice(0, CLIENT_NAME_MAX) ?? null,
+			client: clientDetails({
+				client_name: client.clientName,
+				redirect_uris: client.redirectUris,
+			}),
+			clientName: cleanText(client.clientName ?? "", CLIENT_NAME_MAX) || null,
+			/** Who approved it already, if anyone did. */
+			approvedBy: details.result?.login?.accountId,
 		};
 	};
 
@@ -222,17 +249,23 @@ export function createRouter<Access>(o: {
 	});
 
 	router.get("/connect/:id/request", async (req, res) => {
-		await person(req);
-		const { details, clientId, clientName } = await waiting(req, res);
+		const userId = await person(req);
+		const { details, clientId, clientName, approvedBy } = await waiting(
+			req,
+			res,
+		);
+		if (details.result && approvedBy !== userId) throw answered();
 		const to = new URL(String(details.params.redirect_uri));
+		const web = to.protocol === "https:" || to.protocol === "http:";
 		const out: ConnectRequest = {
 			client: {
 				name: clientName,
 				host: clientId.startsWith("https://") ? new URL(clientId).host : null,
 			},
 			redirect: {
-				host: to.host || to.protocol,
-				local: LOCAL.has(to.hostname),
+				// An app's own scheme (cursor://…) goes to that app, whatever host the address names.
+				host: web ? to.host : to.protocol,
+				local: web && LOCAL.has(to.hostname),
 			},
 		};
 		res.json(out);
@@ -244,19 +277,24 @@ export function createRouter<Access>(o: {
 		async (req, res) => {
 			sameOrigin(req);
 			const userId = await person(req);
-			const { details, clientId, clientName } = await waiting(req, res);
+			const { details, clientId, clientName, client, approvedBy } =
+				await waiting(req, res);
 			if (details.result) {
-				res.json({ redirect: details.returnTo }); // answered already (a double click)
+				// Only the person who approved may carry on with it (a second click, a lost response).
+				if (approvedBy !== userId) throw answered();
+				res.json({ redirect: details.returnTo });
 				return;
 			}
 			const name = cleanName(req.body?.name);
 			const access = await o.parse(req.body?.access, userId);
 			const agentId = await createAgent(o.db, {
+				requestId: details.uid,
 				userId,
 				name,
 				access,
 				clientId,
 				clientName,
+				client,
 			});
 			const grant = new provider.Grant({ accountId: userId, clientId });
 			grant.jti = agentId;
@@ -274,11 +312,14 @@ export function createRouter<Access>(o: {
 
 	router.post("/connect/:id/deny", async (req, res) => {
 		sameOrigin(req);
-		await person(req);
-		const { details } = await waiting(req, res);
-		if (details.result) {
-			res.json({ redirect: details.returnTo });
-			return;
+		const userId = await person(req);
+		const { details, approvedBy } = await waiting(req, res);
+		if (details.result && approvedBy) {
+			// Changing your mind takes the approval back. Someone else's isn't yours to answer.
+			if (approvedBy !== userId) throw answered();
+			await o.disconnect(userId, String(details.result.consent?.grantId));
+		} else if (!details.result && !(await claimRequest(o.db, details.uid))) {
+			throw answered(); // being approved at this moment
 		}
 		const redirect = await provider.interactionResult(
 			req,

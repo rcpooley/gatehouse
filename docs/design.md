@@ -2,14 +2,15 @@
 
 ## Pieces
 
-| File              |                                                                         |
-| ----------------- | ----------------------------------------------------------------------- |
-| `src/index.ts`    | `createGatehouse`, options, `requireAgent`                              |
-| `src/router.ts`   | Every HTTP route. Cleans up requests before the OAuth library sees them |
-| `src/provider.ts` | The configuration of `oidc-provider`                                    |
-| `src/adapter.ts`  | The library's storage, in Postgres                                      |
-| `src/agents.ts`   | Agents: list, edit, disconnect, look up by token, cleanup               |
-| `src/db.ts`       | Tables and migrations                                                   |
+| File               |                                                                         |
+| ------------------ | ----------------------------------------------------------------------- |
+| `src/index.ts`     | `createGatehouse`, options, `requireAgent`                              |
+| `src/router.ts`    | Every HTTP route. Cleans up requests before the OAuth library sees them |
+| `src/provider.ts`  | The configuration of `oidc-provider`                                    |
+| `src/adapter.ts`   | The library's storage, in Postgres                                      |
+| `src/agents.ts`    | Agents: list, edit, disconnect, look up by token, cleanup               |
+| `src/documents.ts` | What is taken from a client's description of itself, and fetching it    |
+| `src/db.ts`        | Tables and migrations                                                   |
 
 ## Agents and credentials
 
@@ -56,6 +57,27 @@ together: a login check that always asks, `loadExistingGrant` that accepts only 
 and removing the library's session cookie from requests. The tests for this run with both a loopback and an
 `https` client, because the library treats them differently.
 
+A request is also answered once. Creating the agent marks the request answered in the same transaction, so
+two answers at the same moment can't both count. After an approval, only the person who gave it can
+continue or take it back, which disconnects the agent.
+
+## Clients
+
+Anyone can introduce a client, so nothing it says is trusted and little of it is used: a name and up to 10
+redirect addresses, whether it registers or publishes a metadata document.
+
+- **Registrations** are stored, so they have a lower rate limit. An unused one is deleted after a day. One
+  that someone approved is kept, because the client reuses its id.
+- **Documents** are fetched when anyone names their URL, without signing in. Gatehouse reads at most 64 KB,
+  counted after decompression, and never fetches what a document points to. The library drops connections
+  to private addresses before sending a request, and if it can't set that up, the fetch is refused.
+- **An approved client's last good document is kept** and used while its site can't be reached. Otherwise
+  an outage there would stop every one of its agents from refreshing. A 404 or 410 means the client was
+  withdrawn, and ends that.
+- **An invalid sign-in request redirects to the client's own registered address with an error**, as OAuth
+  says to. Since anyone can register an address, a link to the app can be made to lead elsewhere. No code
+  or token goes with it.
+
 ## Refresh tokens
 
 A refresh token is replaced on each use, and using an old one is the sign of a stolen copy. But sessions on
@@ -67,13 +89,9 @@ is that a thief who uses a copy within those 30 seconds isn't noticed by this ch
 
 - **Clients are public and "native".** None can keep a secret. Native is what allows a different loopback
   port on each sign-in.
-- **Registrations are trimmed** to a name and redirect addresses. An unused one is deleted after a day, and
-  one that someone approved is kept, because the client reuses its id.
 - **The resource** a client asks for may be the origin or `/mcp`, with or without a trailing slash. All
   mean `/mcp`.
 - **URLs come from `publicUrl`**, never from the request's `Host` or forwarding headers.
-- **Fetching a client's metadata document** goes through the library's check against private addresses.
-  If that check can't be set up, the fetch is refused.
 - **Request bodies are parsed before the library sees them**, to trim them. It logs one warning about that
   per process.
 - **Codes are consumed atomically** in the adapter: the library checks and then consumes, so two requests

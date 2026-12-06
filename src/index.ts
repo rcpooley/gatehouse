@@ -25,7 +25,7 @@ export interface GatehouseOptions<Access> {
 	 * your own routes throw for bad input: it reaches your Express error handler.
 	 */
 	parseAccess: (input: unknown, userId: string) => Access | Promise<Access>;
-	/** Requests a minute allowed from one address (`req.ip`) to the sign-in routes. Default 60. */
+	/** Requests a minute allowed from one address (`req.ip`) to the sign-in routes. Default 60. A sixth of that for registering clients. */
 	rateLimit?: number;
 	/** Where unexpected errors go. Default `console.error`. */
 	onError?: (error: unknown) => void;
@@ -77,6 +77,7 @@ export async function createGatehouse<Access>(
 		secret,
 		onError,
 	});
+	const agents = createAgents<Access>(db, parse);
 	const router = createRouter<Access>({
 		db,
 		provider,
@@ -86,6 +87,7 @@ export async function createGatehouse<Access>(
 		perMinute: options.rateLimit ?? 60,
 		currentUser: async (req) => options.currentUser(req),
 		parse,
+		disconnect: agents.disconnect,
 	});
 
 	const callers = new WeakMap<object, Agent<Access>>();
@@ -116,6 +118,7 @@ export async function createGatehouse<Access>(
 	};
 
 	const tidy = () => cleanup(db).catch(onError);
+	await tidy(); // an app that restarts often would otherwise never get to it
 	const timer = setInterval(tidy, CLEANUP_EVERY);
 	timer.unref();
 
@@ -128,7 +131,7 @@ export async function createGatehouse<Access>(
 				throw new Error("gatehouse: agentOf needs requireAgent first");
 			return agent;
 		},
-		agents: createAgents<Access>(db, parse),
+		agents,
 		close: () => clearInterval(timer),
 	};
 }

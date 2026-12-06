@@ -69,11 +69,13 @@ After approving or denying, set `location.href = redirect`. Errors are `{ error,
 
 - `not_signed_in` (401): send the person to your login and back to this page.
 - `expired` (404): the sign-in is over an hour old, or was started in another browser.
-- `bad_name` (400) and `too_many_agents` (409): show `error`.
+- `answered` (409): someone already approved or denied it. Start again from the agent.
+- `client_unavailable` (502): the site with the client's details can't be read. Trying again may work.
+- `bad_name` (400) and `too_many_agents` (409): show `error`, and let them try again.
 
 Show where the sign-in goes. `client.name` is whatever the client calls itself, so the person needs
 `redirect` to judge it: `local` means a program on their own computer, and otherwise `host` is the site
-that will get access. `client.host` is the site that publishes the client's details, if there is one.
+that will get access, or an app's own scheme, such as `cursor:`. `client.host` is the site that publishes the client's details, if there is one.
 
 ## The agents page
 
@@ -90,14 +92,14 @@ raise its own permissions.
 
 ## Rules it keeps
 
-- Every sign-in asks, and makes a new agent.
+- Every sign-in asks, is answered once, and makes a new agent.
 - An access token lasts an hour. A refresh token lasts 90 days from its last use and is replaced each time.
 - A replaced refresh token still works for 30 seconds. After that, using it disconnects the agent, since
   it may have been stolen.
 - Only hashes of tokens are stored.
 - Agents can't approve agents.
-- A person can have 50 agents, and one address can make 60 sign-in requests a minute (`rateLimit`, counted
-  per process).
+- A person can have 50 agents. One address can make 60 sign-in requests a minute (`rateLimit`, counted per
+  process), and register 10 clients.
 
 How it works inside: [docs/design.md](docs/design.md).
 
